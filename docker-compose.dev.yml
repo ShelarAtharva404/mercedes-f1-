@@ -1,0 +1,28 @@
+version: '3.9'
+
+# Development overrides - volumes for hot-reload, dev builds
+services:
+  backend:
+    build:
+      target: builder
+    command: npx nodemon src/server.js
+    environment:
+      - NODE_ENV=development
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+    ports:
+      - "5000:5000"
+      - "9229:9229"   # Node debugger
+
+  frontend:
+    image: node:20-alpine
+    working_dir: /app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_URL=http://localhost:5000/api

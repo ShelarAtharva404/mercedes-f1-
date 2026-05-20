@@ -1,0 +1,78 @@
+/* Legacy class aliases — ensures pages not yet upgraded still render correctly */
+:root {
+  --black-card: var(--surface);
+  --black-border: var(--border);
+  --black-hover: var(--surface-2);
+  --radius-lg: var(--r-lg);
+  --radius: var(--r-md);
+  --white: var(--text-primary);
+  --gray-400: var(--text-secondary);
+  --mercedes-teal: var(--teal);
+}
+
+.form-group { margin-bottom: 0; }
+.form-group label, .form-group > label { font-size: 13px; font-weight: 500; color: var(--text-secondary); letter-spacing: 0.01em; display: block; margin-bottom: 6px; }
+.form-group input, .form-group textarea, .form-group select,
+input:not([class]), textarea:not([class]) {
+  width: 100%;
+  padding: 10px 14px;
+  font-family: var(--font);
+  font-size: 14px;
+  color: var(--text-primary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  outline: none;
+  transition: border-color var(--duration) var(--ease), box-shadow var(--duration) var(--ease);
+  -webkit-appearance: none;
+}
+.form-group input:focus, .form-group textarea:focus, .form-group select:focus {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(0,210,190,0.12);
+}
+input:focus:not([class]), textarea:focus:not([class]) {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(0,210,190,0.12);
+}
+
+/* Danger button (used in admin pages) */
+.btn-danger { background: var(--danger); color: #fff; border: none; }
+.btn-danger:hover:not(:disabled) { background: #ff6b62; }
+
+/* Badges needed by some pages */
+.badge-teal { background: var(--teal-dim); color: var(--teal); border: 1px solid rgba(0,210,190,0.2); }
+.badge-gray { background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--border); }
+.badge-silver { background: var(--surface-2); color: var(--silver); border: 1px solid var(--border); }
+
+/* Card hover alias */
+.card:hover { border-color: var(--border-hover); }
+
+/* Legacy page padding (pages that still use .page directly) */
+.page { padding-top: var(--nav-h); }
+
+/* ── TIMELINE RESPONSIVENESS ─────────────────────────────────── */
+@media (max-width: 640px) {
+  .timeline-line {
+    left: 20px !important;
+  }
+  .timeline-item {
+    flex-direction: column;
+    gap: 1rem !important;
+  }
+  .timeline-badge {
+    width: auto !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    align-self: flex-start;
+    margin-left: 0;
+    z-index: 2;
+  }
+  .timeline-badge > div {
+    width: 40px !important;
+    height: 40px !important;
+  }
+  .timeline-content {
+    margin-left: 20px;
+    padding: 1.25rem !important;
+  }
+}

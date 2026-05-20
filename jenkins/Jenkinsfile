@@ -1,0 +1,263 @@
+pipeline {
+    agent any
+
+    // ── Global environment variables ─────────────────────────────────────────
+    environment {
+        DOCKER_HUB_REPO     = "yourdockerhub/mercedes-f1"
+        DOCKER_CREDENTIALS  = credentials('dockerhub-credentials')   // Jenkins credential ID
+        AWS_CREDENTIALS     = credentials('aws-credentials')          // Jenkins AWS credential ID
+        EC2_HOST            = credentials('ec2-host')                 // EC2 public IP
+        EC2_USER            = 'ubuntu'
+        SSH_KEY             = credentials('ec2-ssh-key')             // Private key file
+        MONGODB_URI         = credentials('mongodb-uri')              // MongoDB Atlas URI
+        JWT_SECRET          = credentials('jwt-secret')
+        IMAGE_TAG           = "${env.BUILD_NUMBER}"
+        BACKEND_IMAGE       = "${DOCKER_HUB_REPO}-backend:${IMAGE_TAG}"
+        FRONTEND_IMAGE      = "${DOCKER_HUB_REPO}-frontend:${IMAGE_TAG}"
+    }
+
+    // ── Build triggers ────────────────────────────────────────────────────────
+    triggers {
+        githubPush()                           // Trigger on GitHub push
+        // pollSCM('H/5 * * * *')             // Or poll every 5 mins
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 45, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    stages {
+
+        // ── Stage 1: Clone Repository ─────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                echo '📥 Cloning repository...'
+                checkout scm
+                script {
+                    env.GIT_COMMIT_MSG = sh(returnStdout: true, script: 'git log -1 --pretty=%B').trim()
+                    env.GIT_AUTHOR    = sh(returnStdout: true, script: 'git log -1 --pretty=%an').trim()
+                    echo "📌 Commit: ${env.GIT_COMMIT_MSG} by ${env.GIT_AUTHOR}"
+                }
+            }
+        }
+
+        // ── Stage 2: Install Dependencies ────────────────────────────────
+        stage('Install Dependencies') {
+            parallel {
+                stage('Backend Dependencies') {
+                    steps {
+                        dir('backend') {
+                            echo '📦 Installing backend dependencies...'
+                            sh 'npm ci'
+                        }
+                    }
+                }
+                stage('Frontend Dependencies') {
+                    steps {
+                        dir('frontend') {
+                            echo '📦 Installing frontend dependencies...'
+                            sh 'npm ci'
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 3: Run Tests ────────────────────────────────────────────
+        stage('Run Tests') {
+            parallel {
+                stage('Backend Tests') {
+                    steps {
+                        dir('backend') {
+                            echo '🧪 Running backend tests...'
+                            sh 'npm test -- --coverage --passWithNoTests'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: true,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'backend/coverage',
+                                reportFiles: 'lcov-report/index.html',
+                                reportName: 'Backend Coverage'
+                            ])
+                        }
+                    }
+                }
+                stage('Frontend Lint') {
+                    steps {
+                        dir('frontend') {
+                            echo '🔍 Linting frontend...'
+                            sh 'npm run lint --if-present || echo "No lint script, skipping"'
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 4: Build Frontend ───────────────────────────────────────
+        stage('Build Frontend') {
+            steps {
+                dir('frontend') {
+                    echo '🏗️ Building Vite frontend...'
+                    sh 'VITE_API_URL=/api npm run build'
+                    sh 'ls -lh dist/'
+                }
+            }
+        }
+
+        // ── Stage 5: Build Docker Images ──────────────────────────────────
+        stage('Build Docker Images') {
+            steps {
+                echo '🐳 Building Docker images...'
+                script {
+                    sh """
+                        docker build -t ${BACKEND_IMAGE} -t ${DOCKER_HUB_REPO}-backend:latest ./backend
+                        docker build -t ${FRONTEND_IMAGE} -t ${DOCKER_HUB_REPO}-frontend:latest ./frontend
+                    """
+                    echo "✅ Images built: ${BACKEND_IMAGE}, ${FRONTEND_IMAGE}"
+                }
+            }
+        }
+
+        // ── Stage 6: Push to Docker Hub ───────────────────────────────────
+        stage('Push Docker Images') {
+            steps {
+                echo '📤 Pushing Docker images to Docker Hub...'
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                    sh """
+                        echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+                        docker push ${BACKEND_IMAGE}
+                        docker push ${FRONTEND_IMAGE}
+                        docker push ${DOCKER_HUB_REPO}-backend:latest
+                        docker push ${DOCKER_HUB_REPO}-frontend:latest
+                        docker logout
+                    """
+                }
+            }
+        }
+
+        // ── Stage 7: Run Terraform ────────────────────────────────────────
+        stage('Terraform Provision') {
+            when {
+                branch 'main'   // Only provision from main branch
+            }
+            steps {
+                dir('terraform') {
+                    echo '🏗️ Running Terraform to provision AWS infrastructure...'
+                    withCredentials([
+                        string(credentialsId: 'aws-access-key', variable: 'AWS_ACCESS_KEY_ID'),
+                        string(credentialsId: 'aws-secret-key', variable: 'AWS_SECRET_ACCESS_KEY')
+                    ]) {
+                        sh '''
+                            export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+                            export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+                            export AWS_DEFAULT_REGION=us-east-1
+
+                            terraform init
+                            terraform validate
+                            terraform plan -out=tfplan
+                            terraform apply -auto-approve tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ── Stage 8: Deploy to EC2 ────────────────────────────────────────
+        stage('Deploy to EC2') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo '🚀 Deploying to AWS EC2...'
+                withCredentials([sshUserPrivateKey(credentialsId: 'ec2-ssh-key', keyFileVariable: 'SSH_KEY_FILE')]) {
+                    sh """
+                        # Create remote deployment script
+                        cat > /tmp/deploy.sh <<'DEPLOY_SCRIPT'
+#!/bin/bash
+set -e
+
+# Pull latest images
+docker pull ${BACKEND_IMAGE}
+docker pull ${FRONTEND_IMAGE}
+
+# Stop existing containers
+docker-compose -f /app/docker-compose.yml down || true
+
+# Update image tags in .env
+export BACKEND_TAG=${IMAGE_TAG}
+export FRONTEND_TAG=${IMAGE_TAG}
+
+# Start new containers
+docker-compose -f /app/docker-compose.yml up -d
+
+# Clean up old images
+docker image prune -f
+
+echo "✅ Deployment complete!"
+DEPLOY_SCRIPT
+
+                        # Copy compose file and deploy script to EC2
+                        scp -i $SSH_KEY_FILE -o StrictHostKeyChecking=no \
+                            docker-compose.yml \
+                            ${EC2_USER}@${EC2_HOST}:/app/docker-compose.yml
+
+                        scp -i $SSH_KEY_FILE -o StrictHostKeyChecking=no \
+                            /tmp/deploy.sh \
+                            ${EC2_USER}@${EC2_HOST}:/tmp/deploy.sh
+
+                        # Create .env on EC2
+                        ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no ${EC2_USER}@${EC2_HOST} '
+                            cat > /app/.env <<ENVFILE
+MONGODB_URI=${MONGODB_URI}
+JWT_SECRET=${JWT_SECRET}
+NODE_ENV=production
+FRONTEND_URL=http://${EC2_HOST}
+ENVFILE
+                        '
+
+                        # Execute deployment
+                        ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no ${EC2_USER}@${EC2_HOST} \
+                            'chmod +x /tmp/deploy.sh && /tmp/deploy.sh'
+                    """
+                }
+            }
+        }
+
+        // ── Stage 9: Smoke Test ───────────────────────────────────────────
+        stage('Smoke Test') {
+            when { branch 'main' }
+            steps {
+                echo '🔥 Running post-deploy smoke test...'
+                sh """
+                    sleep 20
+                    curl -f http://${EC2_HOST}/health || exit 1
+                    echo "✅ Health check passed!"
+                """
+            }
+        }
+    }
+
+    // ── Post actions ─────────────────────────────────────────────────────────
+    post {
+        success {
+            echo '🏁 Pipeline succeeded! Mercedes F1 site is live.'
+            // slackSend(color: 'good', message: "✅ Mercedes F1 build #${BUILD_NUMBER} deployed successfully!")
+        }
+        failure {
+            echo '❌ Pipeline failed!'
+            // slackSend(color: 'danger', message: "❌ Mercedes F1 build #${BUILD_NUMBER} failed!")
+        }
+        always {
+            echo '🧹 Cleaning up...'
+            sh 'docker image prune -f || true'
+            cleanWs()
+        }
+    }
+}

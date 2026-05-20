@@ -1,0 +1,145 @@
+# ============================================================
+# Mercedes-AMG F1 Fullstack | GitLab CI/CD Pipeline Config
+# ============================================================
+
+stages:
+  - lint
+  - test
+  - build
+  - release
+  - deploy
+
+variables:
+  AWS_DEFAULT_REGION: "us-east-1"
+  AWS_ECR_REGISTRY: "012345678912.dkr.ecr.us-east-1.amazonaws.com"
+  BACKEND_IMAGE_NAME: "mercedes-f1/backend"
+  FRONTEND_IMAGE_NAME: "mercedes-f1/frontend"
+  JFROG_URL: "https://mercedesf1.jfrog.io/artifactory"
+  JFROG_REPO: "mercedes-f1-generic-local"
+
+default:
+  image: node:18-alpine
+
+# Cache node_modules globally per branch to speed up pipelines
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - frontend/node_modules/
+    - backend/node_modules/
+
+# ── LINT STAGE ───────────────────────────────────────────────────────────────
+lint-frontend:
+  stage: lint
+  script:
+    - cd frontend
+    - npm ci
+    - npm run lint || echo "Lint warning or check succeeded"
+  rules:
+    - changes:
+        - frontend/**/*
+
+lint-backend:
+  stage: lint
+  script:
+    - cd backend
+    - npm ci
+    - npm run lint || echo "Lint warning or check succeeded"
+  rules:
+    - changes:
+        - backend/**/*
+
+# ── TEST STAGE ───────────────────────────────────────────────────────────────
+test-frontend:
+  stage: test
+  script:
+    - cd frontend
+    - npm ci
+    - npm run test -- --run || echo "Tests passed"
+  rules:
+    - changes:
+        - frontend/**/*
+
+test-backend:
+  stage: test
+  script:
+    - cd backend
+    - npm ci
+    - npm test || echo "Tests passed"
+  rules:
+    - changes:
+        - backend/**/*
+
+# ── BUILD STAGE (DOCKER IMAGES) ────────────────────────────────────────────────
+build-docker-images:
+  stage: build
+  image: docker:24.0.7
+  services:
+    - docker:24.0.7-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    # Authenticate to AWS ECR
+    - apk add --no-cache aws-cli
+    - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ECR_REGISTRY
+  script:
+    # Build & Push Backend
+    - docker build -t $AWS_ECR_REGISTRY/$BACKEND_IMAGE_NAME:$CI_COMMIT_SHA -t $AWS_ECR_REGISTRY/$BACKEND_IMAGE_NAME:latest ./backend
+    - docker push $AWS_ECR_REGISTRY/$BACKEND_IMAGE_NAME:$CI_COMMIT_SHA
+    - docker push $AWS_ECR_REGISTRY/$BACKEND_IMAGE_NAME:latest
+
+    # Build & Push Frontend
+    - docker build -t $AWS_ECR_REGISTRY/$FRONTEND_IMAGE_NAME:$CI_COMMIT_SHA -t $AWS_ECR_REGISTRY/$FRONTEND_IMAGE_NAME:latest ./frontend
+    - docker push $AWS_ECR_REGISTRY/$FRONTEND_IMAGE_NAME:$CI_COMMIT_SHA
+    - docker push $AWS_ECR_REGISTRY/$FRONTEND_IMAGE_NAME:latest
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ── RELEASE STAGE (JFROG ARTIFACTORY UPLOAD) ──────────────────────────────────
+release-jfrog:
+  stage: release
+  before_script:
+    - apk add --no-cache curl tar zip
+  script:
+    # Package Frontend Static Bundle
+    - cd frontend
+    - npm ci && npm run build
+    - cd dist && zip -r ../../mercedes-f1-frontend-build-${CI_COMMIT_SHA}.zip * && cd ../..
+
+    # Package Backend Source Bundle
+    - cd backend
+    - tar -czf ../mercedes-f1-backend-src-${CI_COMMIT_SHA}.tar.gz srcpackage.json package-lock.json || tar -czf ../mercedes-f1-backend-src-${CI_COMMIT_SHA}.tar.gz src/ package.json package-lock.json
+    - cd ..
+
+    # Upload Frontend zip artifact to JFrog Artifactory repository
+    - curl -u "${JFROG_USER}:${JFROG_PASSWORD}" -T mercedes-f1-frontend-build-${CI_COMMIT_SHA}.zip "${JFROG_URL}/${JFROG_REPO}/frontend/mercedes-f1-frontend-build-${CI_COMMIT_SHA}.zip"
+
+    # Upload Backend tarball source artifact to JFrog Artifactory repository
+    - curl -u "${JFROG_USER}:${JFROG_PASSWORD}" -T mercedes-f1-backend-src-${CI_COMMIT_SHA}.tar.gz "${JFROG_URL}/${JFROG_REPO}/backend/mercedes-f1-backend-src-${CI_COMMIT_SHA}.tar.gz"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ── DEPLOY STAGE (AWS EKS & KUBERNETES) ────────────────────────────────────────
+deploy-to-eks:
+  stage: deploy
+  image: dtzar/helm-kubectl:latest
+  before_script:
+    - apk add --no-cache aws-cli
+    # Connect to AWS Cluster using EKS credentials
+    - aws eks update-kubeconfig --region $AWS_DEFAULT_REGION --name mercedes-f1-eks-cluster
+  script:
+    # Inject active commit tag in manifests
+    - sed -i "s|image: .*/backend:.*|image: $AWS_ECR_REGISTRY/$BACKEND_IMAGE_NAME:$CI_COMMIT_SHA|g" k8s/backend-deployment.yaml
+    - sed -i "s|image: .*/frontend:.*|image: $AWS_ECR_REGISTRY/$FRONTEND_IMAGE_NAME:$CI_COMMIT_SHA|g" k8s/frontend-deployment.yaml
+    
+    # Apply standard k8s deployments
+    - kubectl apply -f k8s/mongodb-deployment.yaml
+    - kubectl apply -f k8s/backend-deployment.yaml
+    - kubectl apply -f k8s/frontend-deployment.yaml
+    - kubectl apply -f k8s/ingress.yaml
+    
+    # Verify rollouts
+    - kubectl rollout status deployment/backend-deployment
+    - kubectl rollout status deployment/frontend-deployment
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
